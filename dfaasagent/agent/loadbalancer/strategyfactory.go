@@ -438,5 +438,15 @@ func (strategyFactory *costBasedStrategyFactory) createStrategy() (Strategy, err
 	}
 	strategy.hacfgupdater = hacfgupdater
 
+	strategy.promq, err = promq.New(
+		_config.PrometheusHost,
+		_config.PrometheusPort,
+		_config.PrometheusStep,
+		strategy.faas.Platform(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("initializing Prometheus client: %w", err)
+	}
+
 	return strategy, nil
 }

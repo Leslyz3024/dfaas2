@@ -81,3 +81,13 @@ type MsgNodeInfoStatic struct {
 
 // StrMsgNodeInfoTypeStatic value for MsgNodeInfoStatic.MsgType.
 const StrMsgNodeInfoTypeStatic = "nodeinfoStatic"
+
+// MsgCostBased defines the format of the PubSub messages regarding a node's
+// local function response times (for CostBased Strategy).
+type MsgCostBased struct {
+	MsgType    string
+	LocalCosts map[string]float64
+}
+
+// MsgTypeCostBased value for MsgCostBased.MsgType.
+const MsgTypeCostBased = "costbased"

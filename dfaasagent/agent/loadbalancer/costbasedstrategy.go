@@ -6,23 +6,34 @@
 package loadbalancer
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
+	"sync"
 	"time"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-
+	"github.com/unimib-datAI/dfaas/dfaasagent/agent/communication"
 	"github.com/unimib-datAI/dfaas/dfaasagent/agent/faas"
 	"github.com/unimib-datAI/dfaas/dfaasagent/agent/hacfgupd"
+	"github.com/unimib-datAI/dfaas/dfaasagent/agent/infogath/promq"
 	"github.com/unimib-datAI/dfaas/dfaasagent/agent/logging"
 )
 
+// CostBasedStrategy implements a cost-aware routing load balancing strategy
+// It distributes requests between the local node and its neighbours based on
+// local response times and remote costs
 type CostBasedStrategy struct {
-	hacfgupdater *hacfgupd.Updater
-	faas         faas.Provider
+	hacfgupdater   *hacfgupd.Updater
+	faas           faas.Provider
+	promq          *promq.Client
+	lastLocalCosts map[string]float64 //Stores the last local costs for each function
+	remoteCosts    map[string]map[string]float64
+	remoteCostsMu  sync.RWMutex
 }
 
+// RunStrategy handles the periodic execution of the recalculation function
 func (strategy *CostBasedStrategy) RunStrategy() error {
 	logger := logging.Logger()
 	logger.Infof("Starting CostBased strategy")
@@ -38,6 +49,10 @@ func (strategy *CostBasedStrategy) RunStrategy() error {
 			return fmt.Errorf("calculating new weights: %w", err)
 		}
 
+		if weights == nil {
+			continue
+		}
+
 		if err = strategy.setProxyWeights(weights); err != nil {
 			return fmt.Errorf("setting new weights: %w", err)
 		}
@@ -50,10 +65,60 @@ func (strategy *CostBasedStrategy) RunStrategy() error {
 	return nil
 }
 
+// OnReceived is executed every time a message from a peer is received
+// It processes CostBased messages and stores the valid response times
+// received from other nodes
 func (strategy *CostBasedStrategy) OnReceived(msg *pubsub.Message) error {
+	logger := logging.Logger()
+
+	nodeID := msg.GetFrom().String()
+
+	if nodeID == _p2pHost.ID().String() {
+		return nil
+	}
+
+	var msgForType struct{ MsgType string }
+
+	if err := json.Unmarshal(msg.GetData(), &msgForType); err != nil {
+		logger.Warnf("Deserializing PubSub message: %v", err)
+		return nil
+	}
+
+	if msgForType.MsgType != MsgTypeCostBased {
+		return nil
+	}
+
+	var objMsg MsgCostBased
+
+	if err := json.Unmarshal(msg.GetData(), &objMsg); err != nil {
+		logger.Warnf("Deserializing CostBased message: %v", err)
+		return nil
+	}
+
+	validCosts := make(map[string]float64)
+
+	for funcName, cost := range objMsg.LocalCosts {
+		if cost > 0 && !math.IsNaN(cost) && !math.IsInf(cost, 0) {
+			validCosts[funcName] = cost
+		}
+	}
+
+	strategy.remoteCostsMu.Lock()
+
+	if strategy.remoteCosts == nil {
+		strategy.remoteCosts = make(map[string]map[string]float64)
+	}
+
+	strategy.remoteCosts[nodeID] = validCosts
+
+	strategy.remoteCostsMu.Unlock()
+
+	logger.Infof("Received local costs from node %s: %v", nodeID, validCosts)
+
 	return nil
 }
 
+// calcolaPesi calculates the load-balancing weights of the local node and its neighbours
 func calcolaPesi(
 	myNodeID string,
 	CL float64,
@@ -98,11 +163,15 @@ func calcolaPesi(
 	return pesi, nil
 }
 
+// calculateWeights calculates the load-balancing weights for each deployed
+// FaaS function using local response times and remote costs
 func (strategy *CostBasedStrategy) calculateWeights() (map[string]map[string]uint, error) {
 	logger := logging.Logger()
 
 	myNodeID := _p2pHost.ID().String()
 
+	// weights maps each function name to its load-balancing weights for each
+	// node, including the node itself
 	weights := make(map[string]map[string]uint)
 
 	var neighbours []string
@@ -118,13 +187,17 @@ func (strategy *CostBasedStrategy) calculateWeights() (map[string]map[string]uin
 		)
 	}
 
+	//temporarily:
+	//require exactly two remote nodes for testing
 	if len(neighbours) != 2 {
-		return nil, fmt.Errorf(
-			"minimal test requires exactly 2 remote nodes, found %d",
+		logger.Warnf(
+			"Waiting for exactly 2 remote nodes, currently found %d",
 			len(neighbours),
 		)
+		return nil, nil
 	}
 
+	// get the list of deployed FaaS functions.
 	funcs, err := strategy.faas.Names()
 	if err != nil {
 		return nil, fmt.Errorf("failed to check deployed functions: %w", err)
@@ -135,6 +208,41 @@ func (strategy *CostBasedStrategy) calculateWeights() (map[string]map[string]uin
 		return nil, fmt.Errorf("at least one function required, found %d", len(funcs))
 	}
 
+	// measure the average round-trip latency towards each neighbour
+	latencies := make(map[string]float64)
+
+	for i := 0; i < len(neighbours); i++ {
+
+		nodeID := neighbours[i]
+
+		latencyMs, err := getLatencyMs(nodeID)
+		if err != nil {
+			logger.Warnf("Failed to measure latency for node %s: %v", nodeID, err)
+			continue
+		}
+
+		latencies[nodeID] = latencyMs
+
+		logger.Infof("Measured latency for node %s: %.2f ms", nodeID, latencyMs)
+	}
+
+	if strategy.lastLocalCosts == nil {
+		strategy.lastLocalCosts = make(map[string]float64)
+	}
+
+	// get the average local response time for each function
+	// over the last 30 seconds
+	end := time.Now().UTC()
+	start := end.Add(-30 * time.Second)
+
+	localRespTimes, err := strategy.promq.AvgRespTimeLocal(start, end)
+	if err != nil {
+		logger.Errorf("Getting local response times: %v", err)
+		localRespTimes = nil
+	}
+
+	logger.Infof("Local response times from Prometheus (ms): %v", localRespTimes)
+
 	for _, funcName := range funcs {
 
 		weights[funcName] = make(map[string]uint)
@@ -143,6 +251,34 @@ func (strategy *CostBasedStrategy) calculateWeights() (map[string]map[string]uin
 			funcName,
 			neighbours,
 		)
+
+		// calculate remote costs by adding network latency to remote response times
+		for nodeID, remoteExecTime := range CR {
+
+			latencyMs, ok := latencies[nodeID]
+			if !ok {
+				delete(CR, nodeID)
+				continue
+			}
+
+			CR[nodeID] = latencyMs + remoteExecTime
+
+			logger.Infof("Function %s: remote node %s, latency = %.2f ms, remote execution time (mock) = %.2f ms, CR = %.2f ms", funcName, nodeID, latencyMs, remoteExecTime, CR[nodeID])
+		}
+
+		// update the local cost when a valid measurement is available
+		// otherwise, keep the last valid value or use the initial mock value
+		if value, ok := localRespTimes[funcName]; ok && value > 0 {
+			strategy.lastLocalCosts[funcName] = float64(value)
+			logger.Infof("Function %s: new local measurement = %.2f ms", funcName, value)
+		}
+
+		if lastCost, ok := strategy.lastLocalCosts[funcName]; ok {
+			CL = lastCost
+			logger.Infof("Function %s: using last valid CL = %.2f ms", funcName, CL)
+		} else {
+			logger.Infof("Function %s: using initial mock CL = %.2f ms", funcName, CL)
+		}
 
 		pesi, err := calcolaPesi(
 			myNodeID,
@@ -166,11 +302,36 @@ func (strategy *CostBasedStrategy) calculateWeights() (map[string]map[string]uin
 		}
 	}
 
+	// collect and publish valid local response times to other DFaaS nodes
+	localCostsToShare := make(map[string]float64)
+
+	for i := 0; i < len(funcs); i++ {
+		funcName := funcs[i]
+
+		if cost, ok := strategy.lastLocalCosts[funcName]; ok {
+			if cost > 0 && !math.IsNaN(cost) && !math.IsInf(cost, 0) {
+				localCostsToShare[funcName] = cost
+			}
+		}
+	}
+
+	msg := MsgCostBased{
+		MsgType:    MsgTypeCostBased,
+		LocalCosts: localCostsToShare,
+	}
+
+	if err := communication.MarshAndPublish(msg); err != nil {
+		logger.Warnf("Publishing local costs: %v", err)
+	} else {
+		logger.Infof("Published local costs: %v", localCostsToShare)
+	}
+
 	debugWeightsNMS(weights)
 
 	return weights, nil
 }
 
+// getMockCostsForFunction returns predefined local costs and remote response times
 func getMockCostsForFunction(funcName string, neighbours []string) (float64, map[string]float64) {
 	CR := make(map[string]float64)
 
@@ -219,6 +380,7 @@ func getMockCostsForFunction(funcName string, neighbours []string) (float64, map
 	return CL, CR
 }
 
+// Update HAProxy configuration with new weights
 func (strategy *CostBasedStrategy) setProxyWeights(weights map[string]map[string]uint) error {
 	funcs, err := strategy.faas.WithTimeout()
 	if err != nil {
